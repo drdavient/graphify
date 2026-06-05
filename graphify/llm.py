@@ -116,6 +116,12 @@ BACKENDS: dict[str, dict] = {
         "temperature": 0,
         "max_tokens": 16384,
     },
+    "codex-cli": {
+        "default_model": "codex-cli",
+        "pricing": {"input": 0.0, "output": 0.0},
+        "temperature": 0,
+        "max_tokens": 16384,
+    },
 }
 
 
@@ -680,6 +686,167 @@ def _call_claude_cli(user_message: str, max_tokens: int = 8192, *, deep_mode: bo
     return result
 
 
+def _codex_cli_output_schema() -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "nodes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "file_type": {"type": "string"},
+                        "source_file": {"type": "string"},
+                        "source_location": {"type": ["string", "null"]},
+                        "source_url": {"type": ["string", "null"]},
+                        "captured_at": {"type": ["string", "null"]},
+                        "author": {"type": ["string", "null"]},
+                        "contributor": {"type": ["string", "null"]},
+                    },
+                    "required": [
+                        "id",
+                        "label",
+                        "file_type",
+                        "source_file",
+                        "source_location",
+                        "source_url",
+                        "captured_at",
+                        "author",
+                        "contributor",
+                    ],
+                    "additionalProperties": False,
+                },
+            },
+            "edges": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string"},
+                        "target": {"type": "string"},
+                        "relation": {"type": "string"},
+                        "confidence": {"type": "string"},
+                        "confidence_score": {"type": "number"},
+                        "source_file": {"type": "string"},
+                        "source_location": {"type": ["string", "null"]},
+                        "weight": {"type": "number"},
+                    },
+                    "required": [
+                        "source",
+                        "target",
+                        "relation",
+                        "confidence",
+                        "confidence_score",
+                        "source_file",
+                        "source_location",
+                        "weight",
+                    ],
+                    "additionalProperties": False,
+                },
+            },
+            "hyperedges": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["nodes", "edges", "hyperedges"],
+        "additionalProperties": False,
+    }
+
+
+def _call_codex_cli(user_message: str, max_tokens: int = 8192, *, deep_mode: bool = False) -> dict:
+    """Call Codex via the locally-installed Codex CLI (`codex exec`)."""
+    import platform
+    import shutil
+    import subprocess
+    import tempfile
+
+    codex_cmd = "codex"
+    if platform.system() == "Windows":
+        cmd_path = shutil.which("codex.cmd")
+        if cmd_path:
+            codex_cmd = cmd_path
+        elif shutil.which("codex") is None:
+            raise RuntimeError(
+                "Codex CLI not found on $PATH. Install Codex and run "
+                "`codex login --device-auth`."
+            )
+    elif shutil.which("codex") is None:
+        raise RuntimeError(
+            "Codex CLI not found on $PATH. Install Codex and run "
+            "`codex login --device-auth`."
+        )
+
+    instruction = (
+        _extraction_system(deep=deep_mode)
+        + "\n\nExtract graph JSON from the files provided on stdin. "
+        + "Return only the schema-shaped JSON object."
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        schema_path = Path(tmp) / "schema.json"
+        output_path = Path(tmp) / "output.json"
+        schema_path.write_text(json.dumps(_codex_cli_output_schema()), encoding="utf-8")
+        cli_args = [
+            codex_cmd,
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--output-schema",
+            str(schema_path),
+            "-o",
+            str(output_path),
+            instruction,
+        ]
+        proc = subprocess.run(
+            cli_args,
+            input=user_message,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=_resolve_api_timeout(),
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"codex exec exited {proc.returncode}: "
+                f"stderr={proc.stderr.strip()[:500]!r}; stdout={proc.stdout.strip()[:500]!r}"
+            )
+        if not output_path.is_file():
+            raise RuntimeError("codex exec produced no parseable output file")
+        raw_content = output_path.read_text(encoding="utf-8")
+
+    if not raw_content.strip():
+        raise RuntimeError("codex exec produced an empty output file")
+    try:
+        json.loads(raw_content)
+        result = _parse_llm_json(raw_content)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"codex exec produced unparseable JSON output: {exc}; "
+            f"first 500 chars: {raw_content[:500]!r}"
+        ) from exc
+    result["input_tokens"] = int(result.get("input_tokens", 0) or 0)
+    result["output_tokens"] = int(result.get("output_tokens", 0) or 0)
+    result["model"] = result.get("model") or "codex-cli"
+    result["finish_reason"] = result.get("finish_reason") or "stop"
+    if _response_is_hollow(raw_content, result) and result["finish_reason"] != "length":
+        print(
+            "[graphify] codex-cli returned a hollow response; treating as "
+            "truncation so adaptive retry can bisect the chunk.",
+            file=sys.stderr,
+        )
+        result["finish_reason"] = "length"
+    return result
+
+
 def _call_bedrock(model: str, user_message: str, max_tokens: int = 8192, *, deep_mode: bool = False) -> dict:
     """Call AWS Bedrock via boto3 Converse API using the standard AWS credential chain."""
     try:
@@ -765,7 +932,7 @@ def extract_files_direct(
             file=sys.stderr,
         )
         key = "ollama"
-    if not key and backend not in ("bedrock", "claude-cli"):
+    if not key and backend not in ("bedrock", "claude-cli", "codex-cli"):
         raise ValueError(
             f"No API key for backend '{backend}'. "
             f"Set {_format_backend_env_keys(backend)} or pass api_key=."
@@ -778,6 +945,8 @@ def extract_files_direct(
         return _call_claude(key, mdl, user_msg, max_tokens=max_out, deep_mode=deep_mode)
     if backend == "claude-cli":
         return _call_claude_cli(user_msg, max_tokens=max_out, deep_mode=deep_mode)
+    if backend == "codex-cli":
+        return _call_codex_cli(user_msg, max_tokens=max_out, deep_mode=deep_mode)
     if backend == "bedrock":
         return _call_bedrock(mdl, user_msg, max_tokens=max_out, deep_mode=deep_mode)
     return _call_openai_compat(
@@ -1103,6 +1272,8 @@ def extract_corpus_parallel(
     # over session state. Force serial unless the user explicitly opts in.
     if backend == "claude-cli" and os.environ.get("GRAPHIFY_CLAUDE_CLI_PARALLEL", "").strip() != "1":
         max_concurrency = 1
+    if backend == "codex-cli":
+        max_concurrency = 1
     workers = max(1, min(max_concurrency, total))
     if workers == 1:
         # Avoid thread pool overhead for single-worker runs (and keep
@@ -1169,6 +1340,11 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
     """
     if backend not in BACKENDS:
         raise ValueError(f"Unknown backend {backend!r}")
+    if backend == "codex-cli":
+        raise ValueError(
+            "codex-cli only supports semantic extraction via extract_files_direct; "
+            "plain-text _call_llm support is not implemented."
+        )
     cfg = BACKENDS[backend]
     key = _get_backend_api_key(backend)
     if not key and backend == "ollama":
