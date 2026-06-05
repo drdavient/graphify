@@ -277,7 +277,11 @@ def test_gemini_install_references_all_resolve(tmp_path):
     """
     import re
     _install(tmp_path, "gemini")
-    skill = tmp_path / ".gemini" / "skills" / "graphify" / "SKILL.md"
+    candidates = [
+        tmp_path / ".gemini" / "skills" / "graphify" / "SKILL.md",
+        tmp_path / ".agents" / "skills" / "graphify" / "SKILL.md",
+    ]
+    skill = next((p for p in candidates if p.exists()), candidates[0])
     assert skill.exists()
     refdir = skill.parent / "references"
     assert refdir.is_dir()

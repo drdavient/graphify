@@ -814,7 +814,7 @@ def to_html(
 generate_html = to_html
 
 
-def _cap_filename(s: str, limit: int = 200) -> str:
+def _cap_filename(s: str, limit: int = 120) -> str:
     """Cap a filename stem to ``limit`` UTF-8 bytes so it stays under the 255-byte
     filesystem limit even after the ``.md`` extension and dedup suffix are added
     (#1094). The cap is on BYTES, not chars, because a label of multibyte
